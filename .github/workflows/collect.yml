@@ -1,0 +1,48 @@
+name: collect
+
+on:
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: collect
+  cancel-in-progress: false
+
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      - name: Read the previous file
+        run: |
+          git fetch --depth=1 origin data:refs/remotes/origin/data && git show origin/data:strum.json > previous.json || true
+      # Scheduled runs start at a random second, so requests never line up on the minute.
+      - if: github.event_name == 'schedule'
+        run: sleep $((RANDOM % 60))
+      - run: node collect.mjs previous.json out/strum.json
+        env:
+          ADDRESSES: ${{ secrets.ADDRESSES }}
+          STRUM_KEY: ${{ secrets.STRUM_KEY }}
+      # One commit on an orphan branch, replaced every run, so the history does not grow.
+      - name: Publish
+        working-directory: out
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init -q -b data
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add strum.json
+          git commit -qm 'data'
+          git push -qf "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git" data
