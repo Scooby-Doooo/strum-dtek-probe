@@ -40,7 +40,7 @@ function readAddresses(text) {
     if (!SITES[a.region]) fail(`${where}.region must be one of ${Object.keys(SITES).join(', ')}.`);
     const city = a.region === 'kyiv' ? (a.city || 'м. Київ') : a.city;
     if (!city || !a.street || !a.house) fail(`${where} needs city (outside Kyiv), street and house.`);
-    for (const value of [city, a.street, String(a.house)]) console.log(`::add-mask::${value}`);
+    // No ::add-mask:: here: masking a short house number blanks every "36" in the log and so reveals it.
     return { id: a.id, region: a.region, city, street: a.street, house: String(a.house) };
   });
 }
