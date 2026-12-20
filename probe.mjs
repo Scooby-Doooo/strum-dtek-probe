@@ -10,9 +10,6 @@ const SITES = [
   { id: 'oem', name: 'Одеська область', url: 'https://www.dtek-oem.com.ua/ua/shutdowns' },
 ];
 
-// A public building, not anyone's home: the Kyiv City State Administration.
-const LOOKUP = { site: 'kem', city: 'м. Київ', street: 'вул. Хрещатик', house: '36' };
-
 const trim = (s, n = 1500) => (s && s.length > n ? s.slice(0, n) + `…(+${s.length - n})` : s);
 
 async function probe(browser, site) {
@@ -42,43 +39,56 @@ async function probe(browser, site) {
       hcaptcha: /hcaptcha/i.test(html),
       blocked: /Request unsuccessful|Access denied/i.test(html),
     };
+    // Top-level const/let in a page script does not land on window, so read the binding itself.
     report.page = await page.evaluate(() => {
-      const ds = window.DisconSchedule;
+      let ds = null;
+      try { ds = DisconSchedule; } catch {}
       const fact = ds?.fact;
       const firstDay = fact?.data ? Object.values(fact.data)[0] : null;
+      const streets = ds?.streets;
       return {
         disconSchedule: ds ? Object.keys(ds) : null,
         factUpdate: fact?.update ?? null,
         factToday: fact?.today ?? null,
         factDays: fact?.data ? Object.keys(fact.data).length : 0,
-        groups: firstDay ? Object.keys(firstDay).length : 0,
+        groups: firstDay ? Object.keys(firstDay) : [],
+        sampleGroup: firstDay ? Object.values(firstDay)[0] : null,
+        streetsShape: streets ? (Array.isArray(streets) ? 'array:' + streets.length : 'object:' + Object.keys(streets).length) : null,
         csrf: !!document.querySelector('meta[name="csrf-token"]'),
-        inputs: [...document.querySelectorAll('form input, form select')].map((e) => e.id || e.name).filter(Boolean).slice(0, 20),
       };
     });
-    if (site.id === LOOKUP.site && report.page.csrf) {
-      // The same request the page sends after a street is chosen in its form.
-      report.lookup = await page.evaluate(async ({ city, street }) => {
+    if (report.page.csrf) {
+      // A public lookup: Khreshchatyk in Kyiv, elsewhere the first street of the first settlement in the page's own list.
+      report.lookup = await page.evaluate(async (kyiv) => {
+        let ds = null;
+        try { ds = DisconSchedule; } catch {}
+        let city = kyiv ? 'м. Київ' : null, street = kyiv ? 'вул. Хрещатик' : null;
+        if (!kyiv && ds?.streets) {
+          const s = ds.streets;
+          if (Array.isArray(s)) { street = s[0]; }
+          else { city = Object.keys(s)[0]; const list = s[city]; street = Array.isArray(list) ? list[0] : Object.keys(list || {})[0]; }
+        }
+        if (!street) return { skipped: 'no street list' };
         const token = document.querySelector('meta[name="csrf-token"]').content;
         const form = new URLSearchParams();
         form.append('method', 'getHomeNum');
-        form.append('data[0][name]', 'city'); form.append('data[0][value]', city);
+        form.append('data[0][name]', 'city'); form.append('data[0][value]', city ?? '');
         form.append('data[1][name]', 'street'); form.append('data[1][value]', street);
-        form.append('data[2][name]', 'updateFact'); form.append('data[2][value]', window.DisconSchedule?.fact?.update ?? '');
+        form.append('data[2][name]', 'updateFact'); form.append('data[2][value]', ds?.fact?.update ?? '');
         const r = await fetch('/ua/ajax', { method: 'POST', body: form, headers: { 'X-CSRF-Token': token, 'X-Requested-With': 'XMLHttpRequest' } });
         const text = await r.text();
-        return { status: r.status, text };
-      }, LOOKUP);
-      try {
-        const json = JSON.parse(report.lookup.text);
-        report.lookup.keys = Object.keys(json);
-        report.lookup.houses = json.data ? Object.keys(json.data).length : 0;
-        report.lookup.house = json.data?.[LOOKUP.house] ?? null;
-        report.lookup.sample = json.data ? Object.values(json.data)[0] : null;
-        delete report.lookup.text;
-      } catch {
-        report.lookup.text = trim(report.lookup.text, 800);
-      }
+        let json = null; try { json = JSON.parse(text); } catch {}
+        const houses = json?.data ? Object.entries(json.data) : [];
+        return {
+          city, street, status: r.status,
+          keys: json ? Object.keys(json) : null,
+          houses: houses.length,
+          sample: houses[0] ?? null,
+          withStatus: houses.filter(([, h]) => h.sub_type || h.start_date || h.end_date).slice(0, 3),
+          updateTimestamp: json?.updateTimestamp ?? null,
+          text: json ? undefined : text.slice(0, 400),
+        };
+      }, site.id === 'kem');
     }
     await mkdir('out', { recursive: true });
     await page.screenshot({ path: `out/${site.id}.png`, fullPage: false });
