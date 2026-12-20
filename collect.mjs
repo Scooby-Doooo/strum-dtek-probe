@@ -1,10 +1,10 @@
-// Reads DTEK's outage pages for the regions of a few saved addresses and writes one encrypted file for Strum.
+// Reads DTEK's outage pages for the regions of a few saved addresses, writes one encrypted file for Strum
+// and once a day publishes each region's settlement and street names for the app's address suggestions.
 // The repository is public, so nothing here may print an address or its status: logs carry counts only.
 import { chromium } from 'playwright';
-import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
-import { gzipSync, gunzipSync } from 'node:zlib';
 import { readFile, writeFile, mkdir } from 'node:fs/promises';
-import { dirname } from 'node:path';
+import { existsSync } from 'node:fs';
+import { readKey, seal, open } from './crypto.mjs';
 
 // Keys are Strum's region ids, so the app reads each region like its current source.
 const SITES = {
@@ -13,59 +13,65 @@ const SITES = {
   dnipro: 'https://www.dtek-dnem.com.ua/ua/shutdowns',
   odesa: 'https://www.dtek-oem.com.ua/ua/shutdowns',
 };
+const KYIV = 'м. Київ';
 // After a challenge page the region is left alone for an hour instead of being asked again every run.
 const CHALLENGE_PAUSE_MS = 60 * 60 * 1000;
+// Street lists barely change; once a day keeps the app's suggestions current at four extra page loads.
+const STREETS_EVERY_MS = 20 * 60 * 60 * 1000;
 
-const [previousPath, outputPath] = process.argv.slice(2);
-const key = Buffer.from(process.env.STRUM_KEY ?? '', 'base64');
-if (key.length !== 32) fail('STRUM_KEY must be 32 bytes in base64.');
-const addresses = readAddresses(process.env.ADDRESSES);
+// dir holds the published branch: strum.json from the previous run and streets/, both rewritten here.
+const [dir] = process.argv.slice(2);
+let key;
+try { key = readKey(process.env.STRUM_KEY); } catch (e) { console.error(e.message); process.exit(1); }
 const now = new Date();
 
-function fail(message) {
-  console.error(message);
-  process.exit(1);
-}
-
-function readAddresses(text) {
-  let list;
-  try { list = JSON.parse(text ?? ''); } catch { fail('ADDRESSES is not valid JSON.'); }
-  if (!Array.isArray(list) || list.length === 0) fail('ADDRESSES must be a non-empty array.');
-  const ids = new Set();
-  return list.map((a, i) => {
-    const where = `ADDRESSES[${i}]`;
-    if (!/^[a-z0-9-]{1,32}$/.test(a?.id ?? '')) fail(`${where}.id must be 1-32 of a-z, 0-9 and -.`);
-    if (ids.has(a.id)) fail(`${where}.id repeats.`);
-    ids.add(a.id);
-    if (!SITES[a.region]) fail(`${where}.region must be one of ${Object.keys(SITES).join(', ')}.`);
-    const city = a.region === 'kyiv' ? (a.city || 'м. Київ') : a.city;
-    if (!city || !a.street || !a.house) fail(`${where} needs city (outside Kyiv), street and house.`);
+// The app writes addresses.enc; the ADDRESSES secret is only a fallback for a hand-made list.
+// A bad entry is skipped and reported, so one typo from the phone never stops the whole collector.
+async function readAddresses() {
+  let list = [];
+  try {
+    if (existsSync('addresses.enc')) list = open(key, JSON.parse(await readFile('addresses.enc', 'utf8')));
+    else if (process.env.ADDRESSES) list = JSON.parse(process.env.ADDRESSES);
+  } catch {
+    console.log('address list unreadable');
+    return { valid: [], invalid: [{ reason: 'unreadable' }] };
+  }
+  if (!Array.isArray(list)) return { valid: [], invalid: [{ reason: 'not-a-list' }] };
+  const valid = [], invalid = [], ids = new Set();
+  list.forEach((a, index) => {
+    const id = typeof a?.id === 'string' && /^[a-z0-9-]{1,32}$/.test(a.id) ? a.id : null;
+    const city = a?.region === 'kyiv' ? (a.city || KYIV) : a?.city;
+    const reason = !id ? 'id' : ids.has(id) ? 'repeated-id' : !SITES[a.region] ? 'region' : !city || !a.street || !a.house ? 'incomplete' : null;
+    if (reason) { invalid.push({ index, id, reason }); return; }
+    ids.add(id);
     // No ::add-mask:: here: masking a short house number blanks every "36" in the log and so reveals it.
-    return { id: a.id, region: a.region, city, street: a.street, house: String(a.house) };
+    valid.push({ id, region: a.region, city, street: String(a.street), house: String(a.house) });
   });
-}
-
-function encrypt(value) {
-  const iv = randomBytes(12);
-  const cipher = createCipheriv('aes-256-gcm', key, iv);
-  const body = Buffer.concat([cipher.update(gzipSync(JSON.stringify(value))), cipher.final(), cipher.getAuthTag()]);
-  return { v: 1, alg: 'A256GCM-gzip', iv: iv.toString('base64'), data: body.toString('base64') };
-}
-
-function decrypt(file) {
-  const body = Buffer.from(file.data, 'base64');
-  const decipher = createDecipheriv('aes-256-gcm', key, Buffer.from(file.iv, 'base64'));
-  decipher.setAuthTag(body.subarray(body.length - 16));
-  return JSON.parse(gunzipSync(Buffer.concat([decipher.update(body.subarray(0, body.length - 16)), decipher.final()])).toString('utf8'));
+  return { valid, invalid };
 }
 
 async function readPrevious() {
   try {
-    return decrypt(JSON.parse(await readFile(previousPath, 'utf8')));
+    return open(key, JSON.parse(await readFile(`${dir}/strum.json`, 'utf8')));
   } catch {
     // First run, or the key was replaced: start over rather than fail.
     return { regions: {}, addresses: {}, pause: {} };
   }
+}
+
+async function readStreetsIndex() {
+  try { return JSON.parse(await readFile(`${dir}/streets/index.json`, 'utf8')); } catch { return { regions: {} }; }
+}
+
+// The page keeps Kyiv's streets as a plain list and other regions as settlement → streets; both become settlement → names.
+function normalizeStreets(region, raw) {
+  const names = (v) => (Array.isArray(v) ? v : v && typeof v === 'object'
+    ? (Object.values(v).every((x) => typeof x === 'string') ? Object.values(v) : Object.keys(v)) : [])
+    .map((x) => (typeof x === 'string' ? x : x?.name ?? x?.title ?? null)).filter(Boolean);
+  const cities = Array.isArray(raw) ? { [KYIV]: names(raw) }
+    : Object.fromEntries(Object.entries(raw ?? {}).map(([city, v]) => [city, names(v)]));
+  for (const city of Object.keys(cities)) cities[city] = [...new Set(cities[city])].sort((x, y) => x.localeCompare(y, 'uk'));
+  return { region, updatedAt: new Date().toISOString(), cities };
 }
 
 // DTEK writes Kyiv wall-clock times as "12:13 20.12.2026" or "20.12.2026 20:28".
@@ -91,7 +97,7 @@ class RegionError extends Error {
   constructor(reason) { super(reason); this.reason = reason; }
 }
 
-async function readRegion(browser, region, list) {
+async function readRegion(browser, region, list, wantStreets) {
   const context = await browser.newContext({ locale: 'uk-UA', timezoneId: 'Europe/Kyiv' });
   const page = await context.newPage();
   try {
@@ -103,6 +109,7 @@ async function readRegion(browser, region, list) {
       throw new RegionError(/hcaptcha|Request unsuccessful/i.test(html) ? 'challenge' : 'page');
     }
     const fact = await page.evaluate(() => ({ data: DisconSchedule.fact.data, update: DisconSchedule.fact.update, today: DisconSchedule.fact.today }));
+    const streetList = wantStreets ? normalizeStreets(region, await page.evaluate(() => DisconSchedule.streets)) : null;
     const houses = {};
     // One request per street returns every house on it, so addresses on one street cost one request.
     const streets = [...new Map(list.map((a) => [`${a.city}|${a.street}`, a])).values()];
@@ -121,7 +128,7 @@ async function readRegion(browser, region, list) {
       if (!reply.ok || reply.json?.result !== true) throw new RegionError('lookup');
       houses[`${a.city}|${a.street}`] = reply.json.data ?? {};
     }
-    return { fact, houses };
+    return { fact, houses, streetList };
   } finally {
     await context.close();
   }
@@ -137,23 +144,31 @@ function house(entry) {
   };
 }
 
+const { valid: addresses, invalid } = await readAddresses();
 const previous = await readPrevious();
+const streetsIndex = await readStreetsIndex();
 const next = {
   v: 1,
   checkedAt: now.toISOString(),
   regions: {},
   addresses: {},
+  // Which entries of the list were skipped and why, so the app can point at the one that is wrong.
+  invalid,
   pause: {},
 };
 const byRegion = Object.groupBy(addresses, (a) => a.region);
-const tally = { ok: 0, failed: 0, paused: 0, found: 0, missing: 0 };
+const streetsDue = Object.keys(SITES).filter((r) => !(Date.parse(streetsIndex.regions?.[r]?.updatedAt ?? '') > now.getTime() - STREETS_EVERY_MS));
+const visit = [...new Set([...Object.keys(byRegion), ...streetsDue])];
+const tally = { ok: 0, failed: 0, paused: 0, found: 0, missing: 0, streets: 0 };
 
 const browser = await chromium.launch();
 try {
-  for (const [region, list] of Object.entries(byRegion)) {
+  for (const region of visit) {
+    const list = byRegion[region] ?? [];
+    const wantStreets = streetsDue.includes(region);
     const pausedUntil = previous.pause?.[region];
     const keep = () => {
-      if (previous.regions?.[region]) next.regions[region] = previous.regions[region];
+      if (list.length && previous.regions?.[region]) next.regions[region] = previous.regions[region];
       for (const a of list) if (previous.addresses?.[a.id]) next.addresses[a.id] = previous.addresses[a.id];
     };
     if (pausedUntil && Date.parse(pausedUntil) > now.getTime()) {
@@ -163,8 +178,8 @@ try {
       continue;
     }
     try {
-      const { fact, houses } = await readRegion(browser, region, list);
-      next.regions[region] = {
+      const { fact, houses, streetList } = await readRegion(browser, region, list, wantStreets);
+      if (list.length) next.regions[region] = {
         regionId: region,
         lastUpdated: new Date().toISOString(),
         lastUpdateStatus: { ok: true },
@@ -176,6 +191,12 @@ try {
           ? { region, found: true, checkedAt: new Date().toISOString(), ...house(entry) }
           : { region, found: false, checkedAt: new Date().toISOString(), groups: [], outage: null };
         tally[entry ? 'found' : 'missing']++;
+      }
+      if (streetList && Object.keys(streetList.cities).length) {
+        await mkdir(`${dir}/streets`, { recursive: true });
+        await writeFile(`${dir}/streets/${region}.json`, JSON.stringify(streetList));
+        streetsIndex.regions = { ...streetsIndex.regions, [region]: { updatedAt: streetList.updatedAt, settlements: Object.keys(streetList.cities).length } };
+        tally.streets++;
       }
       tally.ok++;
     } catch (e) {
@@ -192,6 +213,7 @@ try {
   await browser.close();
 }
 
-await mkdir(dirname(outputPath), { recursive: true });
-await writeFile(outputPath, JSON.stringify(encrypt(next)));
-console.log(`regions ok ${tally.ok}, failed ${tally.failed}, paused ${tally.paused}; addresses found ${tally.found}, missing ${tally.missing}`);
+await mkdir(dir, { recursive: true });
+await writeFile(`${dir}/strum.json`, JSON.stringify(seal(key, next)));
+if (tally.streets) await writeFile(`${dir}/streets/index.json`, JSON.stringify(streetsIndex));
+console.log(`regions ok ${tally.ok}, failed ${tally.failed}, paused ${tally.paused}; addresses found ${tally.found}, missing ${tally.missing}, invalid ${invalid.length}; street lists ${tally.streets}`);

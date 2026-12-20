@@ -4,6 +4,10 @@ on:
   schedule:
     - cron: '*/10 * * * *'
   workflow_dispatch:
+  # The app saves the address list by committing addresses.enc; check the new list right away.
+  push:
+    branches: [main]
+    paths: [addresses.enc]
 
 permissions:
   contents: write
@@ -24,13 +28,14 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npx playwright install --with-deps chromium
-      - name: Read the previous file
+      - name: Read the published branch
         run: |
-          git fetch --depth=1 origin data:refs/remotes/origin/data && git show origin/data:strum.json > previous.json || true
+          mkdir -p out
+          git fetch --depth=1 origin data:refs/remotes/origin/data && git archive origin/data | tar -x -C out || true
       # Scheduled runs start at a random second, so requests never line up on the minute.
       - if: github.event_name == 'schedule'
         run: sleep $((RANDOM % 60))
-      - run: node collect.mjs previous.json out/strum.json
+      - run: node collect.mjs out
         env:
           ADDRESSES: ${{ secrets.ADDRESSES }}
           STRUM_KEY: ${{ secrets.STRUM_KEY }}
@@ -43,6 +48,6 @@ jobs:
           git init -q -b data
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git add strum.json
+          git add -A
           git commit -qm 'data'
           git push -qf "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git" data
