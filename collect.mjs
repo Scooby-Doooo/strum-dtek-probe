@@ -25,24 +25,19 @@ let key;
 try { key = readKey(process.env.STRUM_KEY); } catch (e) { console.error(e.message); process.exit(1); }
 const now = new Date();
 
-// The phone writes addresses.enc and the computer addresses-pc.enc, so neither erases the other's list.
-// The ADDRESSES secret is only a fallback for a hand-made list.
+// Strum on the phone and on the computer share addresses.enc; the ADDRESSES secret is only a fallback for a hand-made list.
 // A bad entry is skipped and reported, so one typo from the phone never stops the whole collector.
 async function readAddresses() {
-  const list = [], valid = [], invalid = [], ids = new Set();
-  for (const file of ['addresses.enc', 'addresses-pc.enc']) {
-    // One broken list must not take the other one with it.
-    try {
-      let part = [];
-      if (existsSync(file)) part = open(key, JSON.parse(await readFile(file, 'utf8')));
-      else if (file === 'addresses.enc' && process.env.ADDRESSES) part = JSON.parse(process.env.ADDRESSES);
-      if (Array.isArray(part)) list.push(...part);
-      else invalid.push({ reason: 'not-a-list' });
-    } catch {
-      console.log('address list unreadable');
-      invalid.push({ reason: 'unreadable' });
-    }
+  let list = [];
+  try {
+    if (existsSync('addresses.enc')) list = open(key, JSON.parse(await readFile('addresses.enc', 'utf8')));
+    else if (process.env.ADDRESSES) list = JSON.parse(process.env.ADDRESSES);
+  } catch {
+    console.log('address list unreadable');
+    return { valid: [], invalid: [{ reason: 'unreadable' }] };
   }
+  if (!Array.isArray(list)) return { valid: [], invalid: [{ reason: 'not-a-list' }] };
+  const valid = [], invalid = [], ids = new Set();
   list.forEach((a, index) => {
     const id = typeof a?.id === 'string' && /^[a-z0-9-]{1,32}$/.test(a.id) ? a.id : null;
     const city = a?.region === 'kyiv' ? (a.city || KYIV) : a?.city;

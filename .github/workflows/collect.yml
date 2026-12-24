@@ -4,10 +4,10 @@ on:
   schedule:
     - cron: '*/10 * * * *'
   workflow_dispatch:
-  # The apps save their address lists by committing these files; check a new list right away.
+  # The apps save the address list by committing addresses.enc; check the new list right away.
   push:
     branches: [main]
-    paths: [addresses.enc, addresses-pc.enc]
+    paths: [addresses.enc]
 
 permissions:
   contents: write
