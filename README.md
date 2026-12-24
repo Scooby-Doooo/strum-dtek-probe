@@ -16,6 +16,7 @@ Logs carry counts only. If DTEK shows a challenge page, that region is skipped f
 - Secret `STRUM_KEY`: 32 random bytes in base64; the app holds the same key.
 - `addresses.enc`: the address list, encrypted with that key. The app commits it; by hand:
   `node addresses.mjs seal list.json > addresses.enc` and `node addresses.mjs open addresses.enc`, with `STRUM_KEY` set.
+- `addresses-pc.enc`: the same kind of list from Strum for Windows. Both lists are checked.
 - Secret `ADDRESSES`: the same list in plain JSON, used only while `addresses.enc` does not exist.
 
 The list is a JSON array. `id` is 1–32 of `a-z`, `0-9`, `-`; `region` is one of `kyiv`, `kyiv-region`, `dnipro`,
