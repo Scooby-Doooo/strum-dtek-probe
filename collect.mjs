@@ -16,6 +16,8 @@ const SITES = {
 const KYIV = 'м. Київ';
 // After a challenge page the region is left alone for an hour instead of being asked again every run.
 const CHALLENGE_PAUSE_MS = 60 * 60 * 1000;
+// A house DTEK does not list is asked about once a day: an address that was corrected comes with a new id and is looked up at once.
+const MISSING_EVERY_MS = 24 * 60 * 60 * 1000;
 // Street lists barely change; once a day keeps the app's suggestions current at four extra page loads.
 const STREETS_EVERY_MS = 20 * 60 * 60 * 1000;
 
@@ -55,7 +57,7 @@ async function readPrevious() {
     return open(key, JSON.parse(await readFile(`${dir}/strum.json`, 'utf8')));
   } catch {
     // First run, or the key was replaced: start over rather than fail.
-    return { regions: {}, addresses: {}, pause: {} };
+    return { regions: {}, addresses: {}, pause: {}, lookupPause: {}, tried: {} };
   }
 }
 
@@ -97,7 +99,22 @@ class RegionError extends Error {
   constructor(reason) { super(reason); this.reason = reason; }
 }
 
-async function readRegion(browser, region, list, wantStreets) {
+// One request per street returns every house on it, so addresses on one street cost one request.
+// The street asked longest ago goes first, so a refusal in the middle does not always hit the same one.
+function streetsToAsk(list) {
+  const missing = (a) => {
+    const last = previous.addresses?.[a.id];
+    return last?.found === false && Date.parse(last.checkedAt) > now.getTime() - MISSING_EVERY_MS;
+  };
+  const tried = (a) => Date.parse(previous.tried?.[a.id] ?? '') || 0;
+  const due = list.filter((a) => !missing(a)).sort((x, y) => tried(x) - tried(y));
+  return [...new Map(due.map((a) => [streetOf(a), a])).values()];
+}
+
+const streetOf = (a) => `${a.city}|${a.street}`;
+
+// streets: one address for each street to ask about. A refused lookup costs only the houses, never the schedule already read.
+async function readRegion(browser, region, streets, wantStreets) {
   const context = await browser.newContext({ locale: 'uk-UA', timezoneId: 'Europe/Kyiv' });
   const page = await context.newPage();
   try {
@@ -110,9 +127,8 @@ async function readRegion(browser, region, list, wantStreets) {
     }
     const fact = await page.evaluate(() => ({ data: DisconSchedule.fact.data, update: DisconSchedule.fact.update, today: DisconSchedule.fact.today }));
     const streetList = wantStreets ? normalizeStreets(region, await page.evaluate(() => DisconSchedule.streets)) : null;
-    const houses = {};
-    // One request per street returns every house on it, so addresses on one street cost one request.
-    const streets = [...new Map(list.map((a) => [`${a.city}|${a.street}`, a])).values()];
+    const houses = {}, asked = [];
+    let failed = false, refused = false;
     for (const [i, a] of streets.entries()) {
       if (i > 0) await pause(2000 + Math.random() * 2000);
       const reply = await page.evaluate(async ({ city, street, update }) => {
@@ -123,12 +139,17 @@ async function readRegion(browser, region, list, wantStreets) {
         form.append('data[2][name]', 'updateFact'); form.append('data[2][value]', update ?? '');
         const token = document.querySelector('meta[name="csrf-token"]')?.content ?? '';
         const r = await fetch('/ua/ajax', { method: 'POST', body: form, headers: { 'X-CSRF-Token': token, 'X-Requested-With': 'XMLHttpRequest' } });
-        try { return { ok: r.ok, json: await r.json() }; } catch { return { ok: false }; }
-      }, { city: a.city, street: a.street, update: fact.update });
-      if (!reply.ok || reply.json?.result !== true) throw new RegionError('lookup');
-      houses[`${a.city}|${a.street}`] = reply.json.data ?? {};
+        try { return { status: r.status, json: await r.json() }; } catch { return { status: r.status }; }
+      }, { city: a.city, street: a.street, update: fact.update }).catch(() => ({ status: 0 }));
+      asked.push(streetOf(a));
+      if (reply.status === 200 && reply.json?.result === true) { houses[streetOf(a)] = reply.json.data ?? {}; continue; }
+      failed = true;
+      console.log(`lookup ${i + 1} of ${streets.length} failed: HTTP ${reply.status}${reply.json ? '' : ', not JSON'}`);
+      // The site itself said no: the rest of the streets are not asked.
+      refused = reply.status === 403 || reply.status === 429;
+      if (refused) break;
     }
-    return { fact, houses, streetList };
+    return { fact, houses, asked, failed, refused, streetList };
   } finally {
     await context.close();
   }
@@ -155,11 +176,17 @@ const next = {
   // Which entries of the list were skipped and why, so the app can point at the one that is wrong.
   invalid,
   pause: {},
+  // Regions whose page opens but whose address lookups were refused, and until when they are left alone.
+  lookupPause: {},
+  // When each address was last asked about, answered or not.
+  tried: {},
 };
 const byRegion = Object.groupBy(addresses, (a) => a.region);
 const streetsDue = Object.keys(SITES).filter((r) => !(Date.parse(streetsIndex.regions?.[r]?.updatedAt ?? '') > now.getTime() - STREETS_EVERY_MS));
 const visit = [...new Set([...Object.keys(byRegion), ...streetsDue])];
-const tally = { ok: 0, failed: 0, paused: 0, found: 0, missing: 0, streets: 0 };
+const tally = { ok: 0, failed: 0, paused: 0, found: 0, missing: 0, kept: 0, streets: 0 };
+
+const keepAddress = (a) => { if (previous.addresses?.[a.id]) next.addresses[a.id] = previous.addresses[a.id]; };
 
 const browser = await chromium.launch();
 try {
@@ -169,8 +196,12 @@ try {
     const pausedUntil = previous.pause?.[region];
     const keep = () => {
       if (list.length && previous.regions?.[region]) next.regions[region] = previous.regions[region];
-      for (const a of list) if (previous.addresses?.[a.id]) next.addresses[a.id] = previous.addresses[a.id];
+      for (const a of list) keepAddress(a);
     };
+    for (const a of list) if (previous.tried?.[a.id]) next.tried[a.id] = previous.tried[a.id];
+    const lookupPause = previous.lookupPause?.[region];
+    const lookupsPaused = !!lookupPause && Date.parse(lookupPause) > now.getTime();
+    if (lookupsPaused) next.lookupPause[region] = lookupPause;
     if (pausedUntil && Date.parse(pausedUntil) > now.getTime()) {
       next.pause[region] = pausedUntil;
       keep();
@@ -178,15 +209,19 @@ try {
       continue;
     }
     try {
-      const { fact, houses, streetList } = await readRegion(browser, region, list, wantStreets);
+      const { fact, houses, asked, failed, refused, streetList } = await readRegion(browser, region, lookupsPaused ? [] : streetsToAsk(list), wantStreets);
+      if (refused) next.lookupPause[region] = new Date(now.getTime() + CHALLENGE_PAUSE_MS).toISOString();
       if (list.length) next.regions[region] = {
         regionId: region,
         lastUpdated: new Date().toISOString(),
-        lastUpdateStatus: { ok: true },
+        lastUpdateStatus: failed || lookupsPaused ? { ok: false, reason: 'lookup' } : { ok: true },
         fact,
       };
       for (const a of list) {
-        const entry = houses[`${a.city}|${a.street}`]?.[a.house];
+        if (asked.includes(streetOf(a))) next.tried[a.id] = now.toISOString();
+        const answer = houses[streetOf(a)];
+        if (!answer) { keepAddress(a); tally.kept++; continue; }
+        const entry = answer[a.house];
         next.addresses[a.id] = entry
           ? { region, found: true, checkedAt: new Date().toISOString(), ...house(entry) }
           : { region, found: false, checkedAt: new Date().toISOString(), groups: [], outage: null };
@@ -216,4 +251,4 @@ try {
 await mkdir(dir, { recursive: true });
 await writeFile(`${dir}/strum.json`, JSON.stringify(seal(key, next)));
 if (tally.streets) await writeFile(`${dir}/streets/index.json`, JSON.stringify(streetsIndex));
-console.log(`regions ok ${tally.ok}, failed ${tally.failed}, paused ${tally.paused}; addresses found ${tally.found}, missing ${tally.missing}, invalid ${invalid.length}; street lists ${tally.streets}`);
+console.log(`regions ok ${tally.ok}, failed ${tally.failed}, paused ${tally.paused}; addresses found ${tally.found}, missing ${tally.missing}, kept ${tally.kept}, invalid ${invalid.length}; street lists ${tally.streets}`);

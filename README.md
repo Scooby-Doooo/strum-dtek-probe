@@ -9,7 +9,9 @@ Results go to the `data` branch, replaced on every run:
 - `streets/<region>.json` and `streets/index.json`: public settlement and street names, refreshed once a day, so the
   app can suggest names exactly as DTEK writes them.
 
-Logs carry counts only. If DTEK shows a challenge page, that region is skipped for an hour; nothing tries to solve it.
+Logs carry counts and HTTP codes only. If DTEK shows a challenge page, that region is skipped for an hour; nothing tries
+to solve it. If the page opens but an address lookup is refused, only lookups stop for an hour: the schedule and the
+answers already received are published. A house DTEK does not list is asked about once a day.
 
 ## Key and addresses
 
@@ -32,6 +34,7 @@ over gzipped JSON.
 
 `strum.json` holds `checkedAt`; `regions`, per region the page's `fact` with `lastUpdated` and `lastUpdateStatus`, the
 same shape as outage-data-ua; `addresses`, per id `found`, `groups`, `outage` (`type`, `text`, `start`, `end`) and
-`checkedAt`; `invalid`, list entries that were skipped, with `index`, `id` and `reason`; and `pause`.
+`checkedAt`; `invalid`, list entries that were skipped, with `index`, `id` and `reason`; `pause` and `lookupPause`, per region until when it, or its address lookups,
+are left alone; and `tried`, per id when it was last asked about.
 
 `streets/<region>.json` is `{ "region", "updatedAt", "cities": { "<settlement>": ["<street>", …] } }`.
