@@ -12,12 +12,23 @@ on:
 permissions:
   contents: write
 
-concurrency:
-  group: collect
-  cancel-in-progress: false
-
 jobs:
+  # Timed runs start up to two minutes late, at a random second, so requests never line up on the minute.
+  # A new address list is checked at once: somebody is waiting for it.
+  delay:
+    if: github.event_name != 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - run: sleep $((RANDOM % 121))
+
   collect:
+    needs: delay
+    if: ${{ !cancelled() }}
+    # Only the collecting itself runs one at a time, so a waiting run does not hold up a new address list.
+    concurrency:
+      group: collect
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 8
     steps:
@@ -32,9 +43,6 @@ jobs:
         run: |
           mkdir -p out
           git fetch --depth=1 origin data:refs/remotes/origin/data && git archive origin/data | tar -x -C out || true
-      # Scheduled runs start at a random second, so requests never line up on the minute.
-      - if: github.event_name == 'schedule'
-        run: sleep $((RANDOM % 60))
       - run: node collect.mjs out
         env:
           ADDRESSES: ${{ secrets.ADDRESSES }}

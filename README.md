@@ -1,6 +1,6 @@
 # strum-dtek-probe
 
-Collects DTEK outage data for a few addresses for the Strum app. Every 10 minutes, and right after the address list
+Collects DTEK outage data for a few addresses for the Strum app. About every 10 minutes, and right after the address list
 changes, a headless browser opens the DTEK shutdowns page of each region that has an address, reads the published
 schedule of every queue and looks up each address's queue and any outage DTEK reports for that house right now.
 
