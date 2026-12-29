@@ -13,6 +13,10 @@ Logs carry counts and HTTP codes only. If DTEK shows a challenge page, that regi
 to solve it. If the page opens but an address lookup is refused, only lookups stop for an hour: the schedule and the
 answers already received are published. A house DTEK does not list is asked about once a day.
 
+During emergency outages DTEK removes the schedules from the page and leaves a notice. The region is then marked in
+`emergency`, its last schedule is kept, and it is checked again on the next run. When a page opens without a schedule or a
+notice, the log says what came instead: the HTTP code, the size, and whether there was a pop-up or a protection script.
+
 ## Key and addresses
 
 - Secret `STRUM_KEY`: 32 random bytes in base64; the app holds the same key.
@@ -35,6 +39,7 @@ over gzipped JSON.
 `strum.json` holds `checkedAt`; `regions`, per region the page's `fact` with `lastUpdated` and `lastUpdateStatus`, the
 same shape as outage-data-ua; `addresses`, per id `found`, `groups`, `outage` (`type`, `text`, `start`, `end`) and
 `checkedAt`; `invalid`, list entries that were skipped, with `index`, `id` and `reason`; `pause` and `lookupPause`, per region until when it, or its address lookups,
-are left alone; and `tried`, per id when it was last asked about.
+are left alone; `tried`, per id when it was last asked about; and `emergency`, per region `checkedAt`, when DTEK's notice that
+the schedules are off was last seen. A region leaves `emergency` once its schedule is read again.
 
 `streets/<region>.json` is `{ "region", "updatedAt", "cities": { "<settlement>": ["<street>", …] } }`.

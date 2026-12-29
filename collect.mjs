@@ -20,6 +20,8 @@ const CHALLENGE_PAUSE_MS = 60 * 60 * 1000;
 const MISSING_EVERY_MS = 24 * 60 * 60 * 1000;
 // Street lists barely change; once a day keeps the app's suggestions current at four extra page loads.
 const STREETS_EVERY_MS = 20 * 60 * 60 * 1000;
+// How long a page that already shows the emergency notice may still bring its schedules.
+const LATE_SCHEDULE_MS = 5000;
 
 // dir holds the published branch: strum.json from the previous run and streets/, both rewritten here.
 const [dir] = process.argv.slice(2);
@@ -57,7 +59,7 @@ async function readPrevious() {
     return open(key, JSON.parse(await readFile(`${dir}/strum.json`, 'utf8')));
   } catch {
     // First run, or the key was replaced: start over rather than fail.
-    return { regions: {}, addresses: {}, pause: {}, lookupPause: {}, tried: {} };
+    return { regions: {}, addresses: {}, pause: {}, lookupPause: {}, tried: {}, emergency: {} };
   }
 }
 
@@ -113,17 +115,32 @@ function streetsToAsk(list) {
 
 const streetOf = (a) => `${a.city}|${a.street}`;
 
+// During emergency outages DTEK takes the schedules off the page and says so in a pop-up. The questions and answers lower on
+// the page always mention emergency outages, so only the pop-up counts.
+function emergencyNotice() {
+  return [...document.querySelectorAll('.m-attention__text')].some((x) =>
+    /екстрені\s+відключення/i.test(x.textContent) && /графіки[^.]*не\s+діють/i.test(x.textContent));
+}
+
+const hasSchedule = () => { try { return !!DisconSchedule?.fact?.data; } catch { return false; } };
+
 // streets: one address for each street to ask about. A refused lookup costs only the houses, never the schedule already read.
 async function readRegion(browser, region, streets, wantStreets) {
   const context = await browser.newContext({ locale: 'uk-UA', timezoneId: 'Europe/Kyiv' });
   const page = await context.newPage();
   try {
+    let code = 0;
     try {
-      await page.goto(SITES[region], { waitUntil: 'domcontentloaded', timeout: 60000 });
-      await page.waitForFunction(() => { try { return !!DisconSchedule?.fact?.data; } catch { return false; } }, null, { timeout: 45000 });
+      code = (await page.goto(SITES[region], { waitUntil: 'domcontentloaded', timeout: 60000 }))?.status() ?? 0;
+      await page.waitForFunction(`(${hasSchedule})() || (${emergencyNotice})()`, null, { timeout: 45000 });
+      if (!await page.evaluate(hasSchedule)) await page.waitForFunction(hasSchedule, null, { timeout: LATE_SCHEDULE_MS });
     } catch {
+      if (await page.evaluate(emergencyNotice).catch(() => false)) throw new RegionError('emergency');
       const html = await page.content().catch(() => '');
-      throw new RegionError(/hcaptcha|Request unsuccessful/i.test(html) ? 'challenge' : 'page');
+      const reason = /hcaptcha|Request unsuccessful/i.test(html) ? 'challenge' : 'page';
+      const popup = await page.evaluate(() => !!document.querySelector('.m-attention__text')).catch(() => false);
+      console.log(`no schedule on the page: HTTP ${code || 'none'}, ${html.length} characters, pop-up ${popup ? 'yes' : 'no'}, protection script ${/_Incapsula_Resource/.test(html) ? 'yes' : 'no'}`);
+      throw new RegionError(reason);
     }
     const fact = await page.evaluate(() => ({ data: DisconSchedule.fact.data, update: DisconSchedule.fact.update, today: DisconSchedule.fact.today }));
     const streetList = wantStreets ? normalizeStreets(region, await page.evaluate(() => DisconSchedule.streets)) : null;
@@ -180,11 +197,13 @@ const next = {
   lookupPause: {},
   // When each address was last asked about, answered or not.
   tried: {},
+  // Regions where DTEK has replaced the schedules with a notice of emergency outages, and when that was last seen.
+  emergency: {},
 };
 const byRegion = Object.groupBy(addresses, (a) => a.region);
 const streetsDue = Object.keys(SITES).filter((r) => !(Date.parse(streetsIndex.regions?.[r]?.updatedAt ?? '') > now.getTime() - STREETS_EVERY_MS));
 const visit = [...new Set([...Object.keys(byRegion), ...streetsDue])];
-const tally = { ok: 0, failed: 0, paused: 0, found: 0, missing: 0, kept: 0, streets: 0 };
+const tally = { ok: 0, emergency: 0, failed: 0, paused: 0, found: 0, missing: 0, kept: 0, streets: 0 };
 
 const keepAddress = (a) => { if (previous.addresses?.[a.id]) next.addresses[a.id] = previous.addresses[a.id]; };
 
@@ -197,6 +216,8 @@ try {
     const keep = () => {
       if (list.length && previous.regions?.[region]) next.regions[region] = previous.regions[region];
       for (const a of list) keepAddress(a);
+      // A page that did not open says nothing new: the notice stays, with the time it was seen.
+      if (list.length && previous.emergency?.[region]) next.emergency[region] = previous.emergency[region];
     };
     for (const a of list) if (previous.tried?.[a.id]) next.tried[a.id] = previous.tried[a.id];
     const lookupPause = previous.lookupPause?.[region];
@@ -238,11 +259,17 @@ try {
       const reason = e instanceof RegionError ? e.reason : 'error';
       keep();
       if (next.regions[region]) next.regions[region] = { ...next.regions[region], lastUpdateStatus: { ok: false, reason } };
+      if (reason === 'emergency') {
+        if (list.length) next.emergency[region] = { checkedAt: new Date().toISOString() };
+        tally.emergency++;
+        continue;
+      }
       if (reason === 'challenge') next.pause[region] = new Date(now.getTime() + CHALLENGE_PAUSE_MS).toISOString();
       tally.failed++;
       console.log(`region failed: ${reason}`);
+    } finally {
+      await pause(3000 + Math.random() * 3000);
     }
-    await pause(3000 + Math.random() * 3000);
   }
 } finally {
   await browser.close();
@@ -251,4 +278,4 @@ try {
 await mkdir(dir, { recursive: true });
 await writeFile(`${dir}/strum.json`, JSON.stringify(seal(key, next)));
 if (tally.streets) await writeFile(`${dir}/streets/index.json`, JSON.stringify(streetsIndex));
-console.log(`regions ok ${tally.ok}, failed ${tally.failed}, paused ${tally.paused}; addresses found ${tally.found}, missing ${tally.missing}, kept ${tally.kept}, invalid ${invalid.length}; street lists ${tally.streets}`);
+console.log(`regions ok ${tally.ok}, emergency ${tally.emergency}, failed ${tally.failed}, paused ${tally.paused}; addresses found ${tally.found}, missing ${tally.missing}, kept ${tally.kept}, invalid ${invalid.length}; street lists ${tally.streets}`);
