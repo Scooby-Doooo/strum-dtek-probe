@@ -203,7 +203,7 @@ const next = {
 const byRegion = Object.groupBy(addresses, (a) => a.region);
 const streetsDue = Object.keys(SITES).filter((r) => !(Date.parse(streetsIndex.regions?.[r]?.updatedAt ?? '') > now.getTime() - STREETS_EVERY_MS));
 const visit = [...new Set([...Object.keys(byRegion), ...streetsDue])];
-const tally = { ok: 0, emergency: 0, failed: 0, paused: 0, found: 0, missing: 0, kept: 0, streets: 0 };
+const tally = { ok: 0, emergency: 0, failed: 0, paused: 0, skipped: 0, found: 0, missing: 0, kept: 0, streets: 0 };
 
 const keepAddress = (a) => { if (previous.addresses?.[a.id]) next.addresses[a.id] = previous.addresses[a.id]; };
 
@@ -227,6 +227,11 @@ try {
       next.pause[region] = pausedUntil;
       keep();
       tally.paused++;
+      continue;
+    }
+    // Street lists can wait: while DTEK refuses any region, regions without an address are not asked at all.
+    if (!list.length && Object.keys(next.pause).length) {
+      tally.skipped++;
       continue;
     }
     try {
@@ -278,4 +283,4 @@ try {
 await mkdir(dir, { recursive: true });
 await writeFile(`${dir}/strum.json`, JSON.stringify(seal(key, next)));
 if (tally.streets) await writeFile(`${dir}/streets/index.json`, JSON.stringify(streetsIndex));
-console.log(`regions ok ${tally.ok}, emergency ${tally.emergency}, failed ${tally.failed}, paused ${tally.paused}; addresses found ${tally.found}, missing ${tally.missing}, kept ${tally.kept}, invalid ${invalid.length}; street lists ${tally.streets}`);
+console.log(`regions ok ${tally.ok}, emergency ${tally.emergency}, failed ${tally.failed}, paused ${tally.paused}, skipped ${tally.skipped}; addresses found ${tally.found}, missing ${tally.missing}, kept ${tally.kept}, invalid ${invalid.length}; street lists ${tally.streets}`);

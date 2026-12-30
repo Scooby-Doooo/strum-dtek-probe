@@ -10,7 +10,8 @@ Results go to the `data` branch, replaced on every run:
   app can suggest names exactly as DTEK writes them.
 
 Logs carry counts and HTTP codes only. If DTEK shows a challenge page, that region is skipped for an hour; nothing tries
-to solve it. If the page opens but an address lookup is refused, only lookups stop for an hour: the schedule and the
+to solve it. While any region is paused, regions without an address are not visited for their street lists.
+If the page opens but an address lookup is refused, only lookups stop for an hour: the schedule and the
 answers already received are published. A house DTEK does not list is asked about once a day.
 
 During emergency outages DTEK removes the schedules from the page and leaves a notice. The region is then marked in
