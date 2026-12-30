@@ -6,6 +6,6 @@
     "test": "node --test"
   },
   "dependencies": {
-    "patchright": "1.66.1"
+    "playwright": "1.66.1"
   }
 }

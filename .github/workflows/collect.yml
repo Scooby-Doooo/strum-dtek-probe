@@ -39,14 +39,13 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
-      - run: npx patchright install --with-deps chromium
+      - run: npx playwright install --with-deps chromium
       - name: Read the published branch
         run: |
           mkdir -p out
           git fetch --depth=1 origin data:refs/remotes/origin/data && git archive origin/data | tar -x -C out || true
       - id: collect
-        run: |
-          if [ "$COLLECT_HEADFUL" = "1" ]; then xvfb-run -a node collect.mjs out; else node collect.mjs out; fi
+        run: node collect.mjs out
         env:
           ADDRESSES: ${{ secrets.ADDRESSES }}
           STRUM_KEY: ${{ secrets.STRUM_KEY }}
@@ -54,8 +53,6 @@ jobs:
           MIN_INTERVAL_MINUTES: ${{ github.event_name == 'push' && '0' || vars.MIN_INTERVAL_MINUTES }}
           PAUSE_MINUTES: ${{ vars.PAUSE_MINUTES }}
           PAUSE_MAX_MINUTES: ${{ vars.PAUSE_MAX_MINUTES }}
-          # "1" opens a real window under a virtual display instead of the new headless mode.
-          COLLECT_HEADFUL: ${{ vars.COLLECT_HEADFUL }}
       # One commit on an orphan branch, replaced every run, so the history does not grow.
       - name: Publish
         working-directory: out

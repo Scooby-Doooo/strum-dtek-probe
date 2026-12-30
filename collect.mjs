@@ -1,11 +1,9 @@
 // Reads DTEK's outage pages for the regions of a few saved addresses, writes one encrypted file for Strum
 // and once a day publishes each region's settlement and street names for the app's address suggestions.
 // The repository is public, so nothing here may print an address or its status: logs carry counts only.
-import { chromium } from 'patchright';
+import { chromium } from 'playwright';
 import { readFile, writeFile, appendFile, mkdir } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { join } from 'node:path';
 import { readKey, seal, open } from './crypto.mjs';
 import { readSettings, refusalPause, isDue, isRefusal } from './settings.mjs';
 
@@ -25,11 +23,6 @@ const MISSING_EVERY_MS = 24 * 60 * 60 * 1000;
 const STREETS_EVERY_MS = 20 * 60 * 60 * 1000;
 // How long a page that already shows the emergency notice may still bring its schedules.
 const LATE_SCHEDULE_MS = 5000;
-// The site should see an ordinary desktop browser: full Chromium in its new headless mode, a common screen size, and a
-// profile kept between runs so the cookies the protection script sets are still there next time.
-const PROFILE_DIR = process.env.COLLECT_PROFILE_DIR || join(homedir(), '.cache', 'strum-dtek-profile');
-const HEADFUL = process.env.COLLECT_HEADFUL === '1';
-const VIEWPORTS = [[1920, 1080], [1600, 900], [1536, 864], [1440, 900], [1366, 768], [1280, 720]];
 
 // dir holds the published branch: strum.json from the previous run and streets/, both rewritten here.
 const [dir] = process.argv.slice(2);
@@ -69,12 +62,6 @@ async function readPrevious() {
     // First run, or the key was replaced: start over rather than fail.
     return { regions: {}, addresses: {}, pause: {}, lookupPause: {}, tried: {}, emergency: {}, visited: {}, refusals: {} };
   }
-}
-
-// Cookies the protection script set during an earlier run, kept encrypted with the same key as strum.json so a
-// challenge already passed is not passed again on the next run.
-async function readCookies() {
-  try { return open(key, JSON.parse(await readFile(`${dir}/profile.enc`, 'utf8'))); } catch { return undefined; }
 }
 
 async function readStreetsIndex() {
@@ -133,59 +120,23 @@ const streetOf = (a) => `${a.city}|${a.street}`;
 // the page always mention emergency outages, so only the pop-up counts.
 function emergencyNotice() {
   return [...document.querySelectorAll('.m-attention__text')].some((x) =>
-    /екстрені\s+відключення/i.test(x.textContent) || /графіки[^.]*не\s+діють/i.test(x.textContent));
+    /екстрені\s+відключення/i.test(x.textContent) && /графіки[^.]*не\s+діють/i.test(x.textContent));
 }
 
 const hasSchedule = () => { try { return !!DisconSchedule?.fact?.data; } catch { return false; } };
 
-// One browser context serves the whole run: the cookies the protection script sets are shared by every region.
-// It is a persistent profile, full Chromium in its new headless mode rather than the headless shell, and cookies saved
-// by an earlier run are applied before the first page opens. The new headless mode still puts "HeadlessChrome" into
-// the user agent, so it is replaced by the same browser's version on the host's real platform.
-async function chromeVersion() {
-  const probe = await chromium.launch({ channel: 'chromium', headless: true });
-  try { return probe.version(); } finally { await probe.close(); }
-}
-
-async function openBrowser(state) {
-  const [width, height] = VIEWPORTS[Math.floor(Math.random() * VIEWPORTS.length)];
-  const platform = process.platform === 'win32' ? 'Windows NT 10.0; Win64; x64'
-    : process.platform === 'darwin' ? 'Macintosh; Intel Mac OS X 10_15_7' : 'X11; Linux x86_64';
-  const version = await chromeVersion();
-  const userAgent = `Mozilla/5.0 (${platform}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${version.split('.')[0]}.0.0.0 Safari/537.36`;
-  const context = await chromium.launchPersistentContext(PROFILE_DIR, {
-    channel: 'chromium',
-    headless: !HEADFUL,
-    userAgent,
-    locale: 'uk-UA',
-    timezoneId: 'Europe/Kyiv',
-    viewport: { width, height },
-    screen: { width, height },
-    deviceScaleFactor: 1,
-    isMobile: false,
-    hasTouch: false,
-    colorScheme: 'light',
-  });
-  if (state) await context.setStorageState(state).catch(() => {});
-  return context;
-}
-
 // streets: one address for each street to ask about. A refused lookup costs only the houses, never the schedule already read.
-async function readRegion(context, region, streets, wantStreets) {
+async function readRegion(browser, region, streets, wantStreets) {
+  const context = await browser.newContext({ locale: 'uk-UA', timezoneId: 'Europe/Kyiv' });
   const page = await context.newPage();
   let code = 0;
-  // The protection page reloads itself once its script has set the cookie, so the last document response is the one that counts.
-  page.on('response', (r) => { if (r.request().isNavigationRequest() && r.frame() === page.mainFrame()) code = r.status(); });
   // Sizes and counts only: the page itself and cookie values never reach the log.
   const describe = async (html) => `HTTP ${code || 'none'}, ${html.length} characters, cookies ${(await context.cookies().catch(() => [])).length}`;
   try {
     try {
-      await page.goto(SITES[region], { waitUntil: 'domcontentloaded', timeout: 60000 });
-      // Waits through the protection page's reload, and finishes only when the schedule or the notice is on the page.
+      code = (await page.goto(SITES[region], { waitUntil: 'domcontentloaded', timeout: 60000 }))?.status() ?? 0;
       await page.waitForFunction(`(${hasSchedule})() || (${emergencyNotice})()`, null, { timeout: 45000 });
       if (!await page.evaluate(hasSchedule)) await page.waitForFunction(hasSchedule, null, { timeout: LATE_SCHEDULE_MS });
-      // A short, uneven pause after opening the page, as a person would take before reading it.
-      await pause(700 + Math.random() * 1300);
     } catch {
       if (await page.evaluate(emergencyNotice).catch(() => false)) throw new RegionError('emergency');
       const html = await page.content().catch(() => '');
@@ -221,7 +172,7 @@ async function readRegion(context, region, streets, wantStreets) {
     }
     return { fact, houses, asked, failed, refused, streetList };
   } finally {
-    await page.close().catch(() => {});
+    await context.close();
   }
 }
 
@@ -265,7 +216,7 @@ const tally = { ok: 0, emergency: 0, failed: 0, paused: 0, waiting: 0, skipped: 
 const keepAddress = (a) => { if (previous.addresses?.[a.id]) next.addresses[a.id] = previous.addresses[a.id]; };
 
 // Started for the first region that is due: a run in which all of them wait needs no browser.
-let context;
+let browser;
 try {
   for (const region of visit) {
     const list = byRegion[region] ?? [];
@@ -301,8 +252,8 @@ try {
     }
     next.visited[region] = now.toISOString();
     try {
-      context ??= await openBrowser(await readCookies());
-      const { fact, houses, asked, failed, refused, streetList } = await readRegion(context, region, lookupsPaused ? [] : streetsToAsk(list), wantStreets);
+      browser ??= await chromium.launch();
+      const { fact, houses, asked, failed, refused, streetList } = await readRegion(browser, region, lookupsPaused ? [] : streetsToAsk(list), wantStreets);
       delete next.refusals[region];
       if (refused) next.lookupPause[region] = new Date(now.getTime() + LOOKUP_PAUSE_MS).toISOString();
       if (list.length) next.regions[region] = {
@@ -349,15 +300,7 @@ try {
     }
   }
 } finally {
-  if (context) {
-    // The cookies the protection script set travel with the run's data, encrypted: the next run starts with them.
-    const state = await context.storageState().catch(() => null);
-    await context.close().catch(() => {});
-    if (state) {
-      await mkdir(dir, { recursive: true }).catch(() => {});
-      await writeFile(`${dir}/profile.enc`, JSON.stringify(seal(key, state))).catch(() => {});
-    }
-  }
+  await browser?.close();
 }
 
 await mkdir(dir, { recursive: true });
