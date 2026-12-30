@@ -43,7 +43,8 @@ jobs:
         run: |
           mkdir -p out
           git fetch --depth=1 origin data:refs/remotes/origin/data && git archive origin/data | tar -x -C out || true
-      - run: node collect.mjs out
+      - id: collect
+        run: node collect.mjs out
         env:
           ADDRESSES: ${{ secrets.ADDRESSES }}
           STRUM_KEY: ${{ secrets.STRUM_KEY }}
@@ -59,3 +60,9 @@ jobs:
           git add -A
           git commit -qm 'data'
           git push -qf "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git" data
+      # Last, so the pause and the data already collected are published even when the run is marked as failed.
+      - name: Report that no page opened
+        if: steps.collect.outputs.unread == 'true'
+        run: |
+          echo '::error::DTEK pages were asked for, but none of them opened'
+          exit 1

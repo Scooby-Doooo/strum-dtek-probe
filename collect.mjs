@@ -2,7 +2,7 @@
 // and once a day publishes each region's settlement and street names for the app's address suggestions.
 // The repository is public, so nothing here may print an address or its status: logs carry counts only.
 import { chromium } from 'playwright';
-import { readFile, writeFile, mkdir } from 'node:fs/promises';
+import { readFile, writeFile, appendFile, mkdir } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { readKey, seal, open } from './crypto.mjs';
 
@@ -284,3 +284,6 @@ await mkdir(dir, { recursive: true });
 await writeFile(`${dir}/strum.json`, JSON.stringify(seal(key, next)));
 if (tally.streets) await writeFile(`${dir}/streets/index.json`, JSON.stringify(streetsIndex));
 console.log(`regions ok ${tally.ok}, emergency ${tally.emergency}, failed ${tally.failed}, paused ${tally.paused}, skipped ${tally.skipped}; addresses found ${tally.found}, missing ${tally.missing}, kept ${tally.kept}, invalid ${invalid.length}; street lists ${tally.streets}`);
+// Pages were asked for and none opened: the workflow publishes what there is and then marks the run as failed.
+const unread = tally.failed > 0 && tally.ok + tally.emergency === 0;
+if (unread && process.env.GITHUB_OUTPUT) await appendFile(process.env.GITHUB_OUTPUT, 'unread=true\n');
