@@ -2,7 +2,7 @@ name: collect
 
 on:
   schedule:
-    - cron: '*/10 * * * *'
+    - cron: '*/30 * * * *'
   workflow_dispatch:
   # The apps save the address list by committing addresses.enc; check the new list right away.
   push:
@@ -29,7 +29,8 @@ jobs:
     concurrency:
       group: collect
       cancel-in-progress: false
-    runs-on: ubuntu-latest
+    # Set the repository variable COLLECT_RUNNER to the label of another runner to move the collecting there.
+    runs-on: ${{ vars.COLLECT_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 8
     steps:
       - uses: actions/checkout@v5
@@ -38,16 +39,23 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
-      - run: npx playwright install --with-deps chromium
+      - run: npx patchright install --with-deps chromium
       - name: Read the published branch
         run: |
           mkdir -p out
           git fetch --depth=1 origin data:refs/remotes/origin/data && git archive origin/data | tar -x -C out || true
       - id: collect
-        run: node collect.mjs out
+        run: |
+          if [ "$COLLECT_HEADFUL" = "1" ]; then xvfb-run -a node collect.mjs out; else node collect.mjs out; fi
         env:
           ADDRESSES: ${{ secrets.ADDRESSES }}
           STRUM_KEY: ${{ secrets.STRUM_KEY }}
+          # Empty variables mean the defaults in settings.mjs. A new address list does not wait for the interval, only for a pause.
+          MIN_INTERVAL_MINUTES: ${{ github.event_name == 'push' && '0' || vars.MIN_INTERVAL_MINUTES }}
+          PAUSE_MINUTES: ${{ vars.PAUSE_MINUTES }}
+          PAUSE_MAX_MINUTES: ${{ vars.PAUSE_MAX_MINUTES }}
+          # "1" opens a real window under a virtual display instead of the new headless mode.
+          COLLECT_HEADFUL: ${{ vars.COLLECT_HEADFUL }}
       # One commit on an orphan branch, replaced every run, so the history does not grow.
       - name: Publish
         working-directory: out

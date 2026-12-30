@@ -1,10 +1,13 @@
 // Reads DTEK's outage pages for the regions of a few saved addresses, writes one encrypted file for Strum
 // and once a day publishes each region's settlement and street names for the app's address suggestions.
 // The repository is public, so nothing here may print an address or its status: logs carry counts only.
-import { chromium } from 'playwright';
+import { chromium } from 'patchright';
 import { readFile, writeFile, appendFile, mkdir } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import { readKey, seal, open } from './crypto.mjs';
+import { readSettings, refusalPause, isDue, isRefusal } from './settings.mjs';
 
 // Keys are Strum's region ids, so the app reads each region like its current source.
 const SITES = {
@@ -14,19 +17,24 @@ const SITES = {
   odesa: 'https://www.dtek-oem.com.ua/ua/shutdowns',
 };
 const KYIV = 'м. Київ';
-// After a challenge page the region is left alone for an hour instead of being asked again every run.
-const CHALLENGE_PAUSE_MS = 60 * 60 * 1000;
+// When only address lookups are refused, only they stop, for an hour.
+const LOOKUP_PAUSE_MS = 60 * 60 * 1000;
 // A house DTEK does not list is asked about once a day: an address that was corrected comes with a new id and is looked up at once.
 const MISSING_EVERY_MS = 24 * 60 * 60 * 1000;
 // Street lists barely change; once a day keeps the app's suggestions current at four extra page loads.
 const STREETS_EVERY_MS = 20 * 60 * 60 * 1000;
 // How long a page that already shows the emergency notice may still bring its schedules.
 const LATE_SCHEDULE_MS = 5000;
+// The site should see an ordinary desktop browser: full Chromium in its new headless mode, a common screen size, and a
+// profile kept between runs so the cookies the protection script sets are still there next time.
+const PROFILE_DIR = process.env.COLLECT_PROFILE_DIR || join(homedir(), '.cache', 'strum-dtek-profile');
+const HEADFUL = process.env.COLLECT_HEADFUL === '1';
+const VIEWPORTS = [[1920, 1080], [1600, 900], [1536, 864], [1440, 900], [1366, 768], [1280, 720]];
 
 // dir holds the published branch: strum.json from the previous run and streets/, both rewritten here.
 const [dir] = process.argv.slice(2);
-let key;
-try { key = readKey(process.env.STRUM_KEY); } catch (e) { console.error(e.message); process.exit(1); }
+let key, settings;
+try { key = readKey(process.env.STRUM_KEY); settings = readSettings(process.env); } catch (e) { console.error(e.message); process.exit(1); }
 const now = new Date();
 
 // Strum on the phone and on the computer share addresses.enc; the ADDRESSES secret is only a fallback for a hand-made list.
@@ -59,8 +67,14 @@ async function readPrevious() {
     return open(key, JSON.parse(await readFile(`${dir}/strum.json`, 'utf8')));
   } catch {
     // First run, or the key was replaced: start over rather than fail.
-    return { regions: {}, addresses: {}, pause: {}, lookupPause: {}, tried: {}, emergency: {} };
+    return { regions: {}, addresses: {}, pause: {}, lookupPause: {}, tried: {}, emergency: {}, visited: {}, refusals: {} };
   }
+}
+
+// Cookies the protection script set during an earlier run, kept encrypted with the same key as strum.json so a
+// challenge already passed is not passed again on the next run.
+async function readCookies() {
+  try { return open(key, JSON.parse(await readFile(`${dir}/profile.enc`, 'utf8'))); } catch { return undefined; }
 }
 
 async function readStreetsIndex() {
@@ -119,29 +133,68 @@ const streetOf = (a) => `${a.city}|${a.street}`;
 // the page always mention emergency outages, so only the pop-up counts.
 function emergencyNotice() {
   return [...document.querySelectorAll('.m-attention__text')].some((x) =>
-    /екстрені\s+відключення/i.test(x.textContent) && /графіки[^.]*не\s+діють/i.test(x.textContent));
+    /екстрені\s+відключення/i.test(x.textContent) || /графіки[^.]*не\s+діють/i.test(x.textContent));
 }
 
 const hasSchedule = () => { try { return !!DisconSchedule?.fact?.data; } catch { return false; } };
 
+// One browser context serves the whole run: the cookies the protection script sets are shared by every region.
+// It is a persistent profile, full Chromium in its new headless mode rather than the headless shell, and cookies saved
+// by an earlier run are applied before the first page opens. The new headless mode still puts "HeadlessChrome" into
+// the user agent, so it is replaced by the same browser's version on the host's real platform.
+async function chromeVersion() {
+  const probe = await chromium.launch({ channel: 'chromium', headless: true });
+  try { return probe.version(); } finally { await probe.close(); }
+}
+
+async function openBrowser(state) {
+  const [width, height] = VIEWPORTS[Math.floor(Math.random() * VIEWPORTS.length)];
+  const platform = process.platform === 'win32' ? 'Windows NT 10.0; Win64; x64'
+    : process.platform === 'darwin' ? 'Macintosh; Intel Mac OS X 10_15_7' : 'X11; Linux x86_64';
+  const version = await chromeVersion();
+  const userAgent = `Mozilla/5.0 (${platform}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${version.split('.')[0]}.0.0.0 Safari/537.36`;
+  const context = await chromium.launchPersistentContext(PROFILE_DIR, {
+    channel: 'chromium',
+    headless: !HEADFUL,
+    userAgent,
+    locale: 'uk-UA',
+    timezoneId: 'Europe/Kyiv',
+    viewport: { width, height },
+    screen: { width, height },
+    deviceScaleFactor: 1,
+    isMobile: false,
+    hasTouch: false,
+    colorScheme: 'light',
+  });
+  if (state) await context.setStorageState(state).catch(() => {});
+  return context;
+}
+
 // streets: one address for each street to ask about. A refused lookup costs only the houses, never the schedule already read.
-async function readRegion(browser, region, streets, wantStreets) {
-  const context = await browser.newContext({ locale: 'uk-UA', timezoneId: 'Europe/Kyiv' });
+async function readRegion(context, region, streets, wantStreets) {
   const page = await context.newPage();
+  let code = 0;
+  // The protection page reloads itself once its script has set the cookie, so the last document response is the one that counts.
+  page.on('response', (r) => { if (r.request().isNavigationRequest() && r.frame() === page.mainFrame()) code = r.status(); });
+  // Sizes and counts only: the page itself and cookie values never reach the log.
+  const describe = async (html) => `HTTP ${code || 'none'}, ${html.length} characters, cookies ${(await context.cookies().catch(() => [])).length}`;
   try {
-    let code = 0;
     try {
-      code = (await page.goto(SITES[region], { waitUntil: 'domcontentloaded', timeout: 60000 }))?.status() ?? 0;
+      await page.goto(SITES[region], { waitUntil: 'domcontentloaded', timeout: 60000 });
+      // Waits through the protection page's reload, and finishes only when the schedule or the notice is on the page.
       await page.waitForFunction(`(${hasSchedule})() || (${emergencyNotice})()`, null, { timeout: 45000 });
       if (!await page.evaluate(hasSchedule)) await page.waitForFunction(hasSchedule, null, { timeout: LATE_SCHEDULE_MS });
+      // A short, uneven pause after opening the page, as a person would take before reading it.
+      await pause(700 + Math.random() * 1300);
     } catch {
       if (await page.evaluate(emergencyNotice).catch(() => false)) throw new RegionError('emergency');
       const html = await page.content().catch(() => '');
-      const reason = /hcaptcha|Request unsuccessful/i.test(html) ? 'challenge' : 'page';
+      const reason = isRefusal(code, html) ? 'challenge' : 'page';
       const popup = await page.evaluate(() => !!document.querySelector('.m-attention__text')).catch(() => false);
-      console.log(`no schedule on the page: HTTP ${code || 'none'}, ${html.length} characters, pop-up ${popup ? 'yes' : 'no'}, protection script ${/_Incapsula_Resource/.test(html) ? 'yes' : 'no'}`);
+      console.log(`no schedule on the page: ${await describe(html)}, pop-up ${popup ? 'yes' : 'no'}, protection script ${/_Incapsula_Resource/.test(html) ? 'yes' : 'no'}`);
       throw new RegionError(reason);
     }
+    console.log(`page opened: ${await describe(await page.content())}`);
     const fact = await page.evaluate(() => ({ data: DisconSchedule.fact.data, update: DisconSchedule.fact.update, today: DisconSchedule.fact.today }));
     const streetList = wantStreets ? normalizeStreets(region, await page.evaluate(() => DisconSchedule.streets)) : null;
     const houses = {}, asked = [];
@@ -168,7 +221,7 @@ async function readRegion(browser, region, streets, wantStreets) {
     }
     return { fact, houses, asked, failed, refused, streetList };
   } finally {
-    await context.close();
+    await page.close().catch(() => {});
   }
 }
 
@@ -199,15 +252,20 @@ const next = {
   tried: {},
   // Regions where DTEK has replaced the schedules with a notice of emergency outages, and when that was last seen.
   emergency: {},
+  // When each region's page was last asked for, opened or not.
+  visited: {},
+  // How many times in a row a region's page was refused; the pause grows with it.
+  refusals: {},
 };
 const byRegion = Object.groupBy(addresses, (a) => a.region);
 const streetsDue = Object.keys(SITES).filter((r) => !(Date.parse(streetsIndex.regions?.[r]?.updatedAt ?? '') > now.getTime() - STREETS_EVERY_MS));
 const visit = [...new Set([...Object.keys(byRegion), ...streetsDue])];
-const tally = { ok: 0, emergency: 0, failed: 0, paused: 0, skipped: 0, found: 0, missing: 0, kept: 0, streets: 0 };
+const tally = { ok: 0, emergency: 0, failed: 0, paused: 0, waiting: 0, skipped: 0, found: 0, missing: 0, kept: 0, streets: 0 };
 
 const keepAddress = (a) => { if (previous.addresses?.[a.id]) next.addresses[a.id] = previous.addresses[a.id]; };
 
-const browser = await chromium.launch();
+// Started for the first region that is due: a run in which all of them wait needs no browser.
+let context;
 try {
   for (const region of visit) {
     const list = byRegion[region] ?? [];
@@ -220,6 +278,8 @@ try {
       if (list.length && previous.emergency?.[region]) next.emergency[region] = previous.emergency[region];
     };
     for (const a of list) if (previous.tried?.[a.id]) next.tried[a.id] = previous.tried[a.id];
+    if (previous.visited?.[region]) next.visited[region] = previous.visited[region];
+    if (previous.refusals?.[region]) next.refusals[region] = previous.refusals[region];
     const lookupPause = previous.lookupPause?.[region];
     const lookupsPaused = !!lookupPause && Date.parse(lookupPause) > now.getTime();
     if (lookupsPaused) next.lookupPause[region] = lookupPause;
@@ -229,14 +289,22 @@ try {
       tally.paused++;
       continue;
     }
+    if (!isDue(settings, previous.visited?.[region], now.getTime())) {
+      keep();
+      tally.waiting++;
+      continue;
+    }
     // Street lists can wait: while DTEK refuses any region, regions without an address are not asked at all.
     if (!list.length && Object.keys(next.pause).length) {
       tally.skipped++;
       continue;
     }
+    next.visited[region] = now.toISOString();
     try {
-      const { fact, houses, asked, failed, refused, streetList } = await readRegion(browser, region, lookupsPaused ? [] : streetsToAsk(list), wantStreets);
-      if (refused) next.lookupPause[region] = new Date(now.getTime() + CHALLENGE_PAUSE_MS).toISOString();
+      context ??= await openBrowser(await readCookies());
+      const { fact, houses, asked, failed, refused, streetList } = await readRegion(context, region, lookupsPaused ? [] : streetsToAsk(list), wantStreets);
+      delete next.refusals[region];
+      if (refused) next.lookupPause[region] = new Date(now.getTime() + LOOKUP_PAUSE_MS).toISOString();
       if (list.length) next.regions[region] = {
         regionId: region,
         lastUpdated: new Date().toISOString(),
@@ -265,11 +333,15 @@ try {
       keep();
       if (next.regions[region]) next.regions[region] = { ...next.regions[region], lastUpdateStatus: { ok: false, reason } };
       if (reason === 'emergency') {
+        delete next.refusals[region];
         if (list.length) next.emergency[region] = { checkedAt: new Date().toISOString() };
         tally.emergency++;
         continue;
       }
-      if (reason === 'challenge') next.pause[region] = new Date(now.getTime() + CHALLENGE_PAUSE_MS).toISOString();
+      if (reason === 'challenge') {
+        next.refusals[region] = (next.refusals[region] ?? 0) + 1;
+        next.pause[region] = new Date(now.getTime() + refusalPause(settings, next.refusals[region])).toISOString();
+      }
       tally.failed++;
       console.log(`region failed: ${reason}`);
     } finally {
@@ -277,13 +349,21 @@ try {
     }
   }
 } finally {
-  await browser.close();
+  if (context) {
+    // The cookies the protection script set travel with the run's data, encrypted: the next run starts with them.
+    const state = await context.storageState().catch(() => null);
+    await context.close().catch(() => {});
+    if (state) {
+      await mkdir(dir, { recursive: true }).catch(() => {});
+      await writeFile(`${dir}/profile.enc`, JSON.stringify(seal(key, state))).catch(() => {});
+    }
+  }
 }
 
 await mkdir(dir, { recursive: true });
 await writeFile(`${dir}/strum.json`, JSON.stringify(seal(key, next)));
 if (tally.streets) await writeFile(`${dir}/streets/index.json`, JSON.stringify(streetsIndex));
-console.log(`regions ok ${tally.ok}, emergency ${tally.emergency}, failed ${tally.failed}, paused ${tally.paused}, skipped ${tally.skipped}; addresses found ${tally.found}, missing ${tally.missing}, kept ${tally.kept}, invalid ${invalid.length}; street lists ${tally.streets}`);
+console.log(`regions ok ${tally.ok}, emergency ${tally.emergency}, failed ${tally.failed}, paused ${tally.paused}, waiting ${tally.waiting}, skipped ${tally.skipped}; addresses found ${tally.found}, missing ${tally.missing}, kept ${tally.kept}, invalid ${invalid.length}; street lists ${tally.streets}`);
 // Pages were asked for and none opened: the workflow publishes what there is and then marks the run as failed.
 const unread = tally.failed > 0 && tally.ok + tally.emergency === 0;
 if (unread && process.env.GITHUB_OUTPUT) await appendFile(process.env.GITHUB_OUTPUT, 'unread=true\n');
